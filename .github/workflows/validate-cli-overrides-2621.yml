@@ -1,0 +1,67 @@
+name: Validate CLI override persistence
+on:
+  push:
+    branches:
+      - validate/cli-overrides-not-persisted-2621
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Install Linux native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1 libfreetype6 libgl1 libx11-6 libice6 libsm6
+      - name: Reproduce the regression before the fix
+        shell: bash
+        run: |
+          set -eu
+          git checkout 614c3dee11540fc399fc5fe4e9926582d01fe68c -- source/ImageGlass.Lib/Settings/Config_Static.cs source/ImageGlass.Lib/Settings/Config.cs
+          set +e
+          dotnet test source/tests/ImageGlass.Lib.Tests -p:Platform=x64 --filter 'FullyQualifiedName~ConfigPersistenceTests' --logger 'trx;LogFileName=baseline.trx' --results-directory "$RUNNER_TEMP/ig-baseline"
+          status=$?
+          set -e
+          test "$status" -ne 0
+          python3 - "$RUNNER_TEMP/ig-baseline/baseline.trx" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          results = root.findall('.//{*}UnitTestResult')
+          assert len(results) == 5, [(r.get('testName'), r.get('outcome')) for r in results]
+          failures = [r for r in results if r.get('outcome') == 'Failed']
+          assert len(failures) == 4, [(r.get('testName'), r.get('outcome')) for r in results]
+          assert any('OrdinarySettingsStillPersist' in r.get('testName', '') and r.get('outcome') == 'Passed' for r in results)
+          for result in failures:
+              msg = result.findtext('.//{*}Message') or ''
+              assert 'Assert.' in msg and 'Failure' in msg, (result.get('testName'), msg)
+              print(result.get('testName'), msg)
+          PY
+          git restore --source=HEAD --staged --worktree source/ImageGlass.Lib/Settings/Config_Static.cs source/ImageGlass.Lib/Settings/Config.cs
+      - name: Run fixed regression tests
+        run: |
+          dotnet test source/tests/ImageGlass.Lib.Tests -p:Platform=x64 --filter 'FullyQualifiedName~ConfigPersistenceTests' --logger 'trx;LogFileName=fixed.trx' --results-directory "$RUNNER_TEMP/ig-fixed"
+          python3 - "$RUNNER_TEMP/ig-fixed/fixed.trx" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          results = ET.parse(sys.argv[1]).getroot().findall('.//{*}UnitTestResult')
+          assert len(results) == 5 and all(r.get('outcome') == 'Passed' for r in results), [(r.get('testName'), r.get('outcome')) for r in results]
+          print('All five regression/control cases passed.')
+          PY
+      - name: Run existing library tests
+        run: dotnet test source/tests/ImageGlass.Lib.Tests -p:Platform=x64 --logger 'trx;LogFileName=suite.trx' --results-directory "$RUNNER_TEMP/ig-suite"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: config-persistence-test-results
+          path: |
+            ${{ runner.temp }}/ig-baseline/*.trx
+            ${{ runner.temp }}/ig-fixed/*.trx
+            ${{ runner.temp }}/ig-suite/*.trx
